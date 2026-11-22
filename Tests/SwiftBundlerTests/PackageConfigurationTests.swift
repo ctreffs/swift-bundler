@@ -1,5 +1,6 @@
 import Testing
 import Foundation
+import TOMLKit
 import Version
 
 @testable import SwiftBundler
@@ -41,7 +42,243 @@ struct PackageConfigurationTests {
     )
   }
 
+  static func decodeOverlayGatingTestConfiguration(
+    _ contents: String,
+    effectiveConfigVersion: Version
+  ) throws -> OverlayGatingTestConfiguration {
+    try PackageConfiguration.$effectiveConfigVersion.withValue(effectiveConfigVersion) {
+      #expect(PackageConfiguration.effectiveConfigVersion == effectiveConfigVersion)
+      return try TOMLDecoder().decode(
+        OverlayGatingTestConfiguration.self,
+        from: contents
+      )
+    }
+  }
+
   // MARK: - Tests
+
+  @Test func testIntroducedPropertyInOverlayIsRejectedForOlderConfigVersion() throws {
+    let contents = """
+      value = "base"
+
+      [[overlays]]
+      condition = "true"
+      new_value = "overlay"
+      """
+
+    do {
+      _ = try Self.decodeOverlayGatingTestConfiguration(
+        contents,
+        effectiveConfigVersion: Version(3, 0, 0)
+      )
+      Issue.record(
+        "Expected an @Introduced property set via an overlay to be rejected for a 3.0.0 config"
+      )
+    } catch let error as PackageConfiguration.Error {
+      guard case .propertyNotSupportedByConfigVersion = error.message else {
+        Issue.record("Unexpected error: \(error)")
+        return
+      }
+    }
+  }
+
+  @Test func testAvailableIntroducedPropertyInOverlayIsRejectedForOlderConfigVersion() throws {
+    let contents = """
+      [[overlays]]
+      condition = "platform(linux)"
+      new_linux_value = true
+      """
+
+    do {
+      _ = try Self.decodeOverlayGatingTestConfiguration(
+        contents,
+        effectiveConfigVersion: Version(3, 0, 0)
+      )
+      Issue.record(
+        """
+        Expected an @Available + @Introduced property set via an overlay to be \
+        rejected for a 3.0.0 config
+        """
+      )
+    } catch let error as PackageConfiguration.Error {
+      guard case .propertyNotSupportedByConfigVersion = error.message else {
+        Issue.record("Unexpected error: \(error)")
+        return
+      }
+    }
+  }
+
+  @Test func testIntroducedPropertyInOverlayIsAcceptedForNewConfigVersion() throws {
+    let contents = """
+      value = "base"
+
+      [[overlays]]
+      condition = "true"
+      new_value = "overlay"
+      """
+
+    let configuration = try Self.decodeOverlayGatingTestConfiguration(
+      contents,
+      effectiveConfigVersion: Version(3, 1, 0)
+    )
+
+    #expect(configuration.value == "base")
+    #expect(configuration.newValue == nil)
+    #expect(configuration.overlays?.first?.newValue == "overlay")
+  }
+
+  @Test func testAvailableIntroducedPropertyInOverlayIsAcceptedForNewConfigVersion() throws {
+    let contents = """
+      [[overlays]]
+      condition = "platform(linux)"
+      new_linux_value = true
+      """
+
+    let configuration = try Self.decodeOverlayGatingTestConfiguration(
+      contents,
+      effectiveConfigVersion: Version(3, 1, 0)
+    )
+
+    #expect(configuration.newLinuxValue == false)
+    #expect(configuration.overlays?.first?.newLinuxValue == true)
+  }
+
+  @Test func testPlistAndMetadataOverlayMerging() async throws {
+    let contents = """
+      format_version = 2
+
+      [apps.HelloWorld]
+      product = "HelloWorld"
+      identifier = "com.example.HelloWorld"
+      version = "1.0.0"
+
+      [apps.HelloWorld.plist]
+      BaseOnly = "base"
+      Overridden = "base"
+      Nested = { BaseOnly = "base", Overridden = "base" }
+
+      [apps.HelloWorld.metadata]
+      BaseOnly = "base"
+      Overridden = "base"
+
+      [[apps.HelloWorld.overlays]]
+      condition = "platform(linux)"
+      plist = {
+        OverlayOnly = "overlay",
+        Overridden = "overlay",
+        Nested = { OverlayOnly = "overlay", Overridden = "overlay" }
+      }
+      metadata = { OverlayOnly = "overlay", Overridden = "overlay" }
+      """
+
+    let context = ConfigurationFlattener.Context(
+      platform: .linux,
+      bundler: .linuxGeneric,
+      architectures: [.host]
+    )
+
+    let configuration = try await Self.flattenTOMLConfiguration(
+      contents,
+      with: context
+    )
+
+    let app = try #require(configuration.apps["HelloWorld"])
+
+    #expect(app.plist["BaseOnly"] == .string("base"))
+    #expect(app.plist["OverlayOnly"] == .string("overlay"))
+    #expect(app.plist["Overridden"] == .string("overlay"))
+    #expect(
+      app.plist["Nested"] == .dictionary([
+        "BaseOnly": .string("base"),
+        "OverlayOnly": .string("overlay"),
+        "Overridden": .string("overlay"),
+      ])
+    )
+
+    #expect(app.metadata["BaseOnly"] == .string("base"))
+    #expect(app.metadata["OverlayOnly"] == .string("overlay"))
+    #expect(app.metadata["Overridden"] == .string("overlay"))
+  }
+
+  @Test func testV2MigrationDefaultsMissingBundleIdentifier() async throws {
+    let contents = """
+      [apps.HelloWorld]
+      product = "HelloWorld"
+      version = "1.0.0"
+      """
+
+    let configuration = try await Self.parseTOMLConfiguration(contents)
+
+    #expect(
+      configuration.apps?["HelloWorld"]?.identifier == "com.example.HelloWorld"
+    )
+  }
+
+  @Test func testV2ConfigurationMigrationCreatesBackup() async throws {
+    let directory = FileManager.default.temporaryDirectory / UUID().uuidString
+    try FileManager.default.createDirectory(at: directory)
+    defer {
+      try? FileManager.default.removeItem(at: directory)
+    }
+
+    let original = """
+      [apps.HelloWorld]
+      product = "HelloWorld"
+      version = "1.0.0"
+      bundle_identifier = "com.example.HelloWorld"
+      """
+
+    let configurationFile = directory / "Bundler.toml"
+    try original.write(to: configurationFile, atomically: true, encoding: .utf8)
+
+    _ = try await PackageConfiguration.load(
+      fromDirectory: directory,
+      migrateConfiguration: true
+    )
+
+    let backupFile = directory / "Bundler.toml.orig"
+    let backupExists = FileManager.default.fileExists(atPath: backupFile.path)
+
+    try #require(
+      backupExists,
+      "Migration should create a backup of the original config"
+    )
+
+    let backupContents = try String(contentsOf: backupFile)
+    #expect(backupContents == original)
+  }
+
+  @Test func testConfigMigrateSucceedsWhenAlreadyUpToDate() async throws {
+    let directory = FileManager.default.temporaryDirectory
+      .appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(
+      at: directory,
+      withIntermediateDirectories: true
+    )
+    defer {
+      try? FileManager.default.removeItem(at: directory)
+    }
+
+    let contents = """
+      format_version = 2
+
+      [apps.HelloWorld]
+      product = "HelloWorld"
+      identifier = "com.example.HelloWorld"
+      version = "1.0.0"
+      """
+
+    let configurationFile = directory / "Bundler.toml"
+    try contents.write(to: configurationFile, atomically: true, encoding: .utf8)
+
+    let command = try ConfigMigrateCommand.parse([
+      "--directory", directory.path,
+    ])
+    try await command.wrappedRun()
+
+    let contentsAfterMigration = try String(contentsOf: configurationFile)
+    #expect(contentsAfterMigration == contents)
+  }
 
   /// Ensure that we can correctly load a Swift Bundler 1.x configuration file.
   @Test func testSwiftBundlerV1ConfigurationLoading() async throws {

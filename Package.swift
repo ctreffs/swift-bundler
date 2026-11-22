@@ -47,6 +47,11 @@ let package = Package(
     .package(url: "https://github.com/mxcl/Version", from: "2.0.0"),
     .package(url: "https://github.com/swiftlang/swift-docc-plugin", from: "1.0.0"),
     .package(url: "https://github.com/tuist/XcodeProj", from: "8.16.0"),
+    // XcodeProj depends on AEXML. AEXML introduced a breaking change in 4.7.2
+    // when they bumped their macOS deployment target to 10.14. We have to depend
+    // on AEXML ourselves just to avoid SwiftPM occasionally resolving a version
+    // greater than 4.7.1. It's done it in CI before.
+    .package(url: "https://github.com/tadija/AEXML", "4.6.1"..<"4.7.2"),
     .package(url: "https://github.com/yonaskolb/XcodeGen", from: "2.42.0"),
     .package(url: "https://github.com/swiftlang/swift-syntax", "601.0.0"..<"604.0.0"),
     .package(url: "https://github.com/swhitty/FlyingFox", from: "0.22.0"),
@@ -58,16 +63,16 @@ let package = Package(
     .package(url: "https://github.com/CoreOffice/XMLCoder", from: "0.17.1"),
     .package(url: "https://github.com/adam-fowler/async-collections.git", from: "0.1.0"),
     .package(url: "https://github.com/gregcotten/AsyncProcess", from: "0.0.5"),
-    .package(url: "https://github.com/stackotter/ErrorKit", from: "2.1.0"),
+    .package(url: "https://github.com/stackotter/ErrorKit", from: "2.1.2"),
     .package(
       url: "https://github.com/stackotter/swift-macro-toolkit",
       .upToNextMinor(from: "0.9.0")
     ),
     .package(url: "https://github.com/swhitty/swift-mutex", .upToNextMinor(from: "0.0.6")),
-    .package(url: "https://github.com/stackotter/swift-ico", .upToNextMinor(from: "0.2.0")),
+    .package(url: "https://github.com/stackotter/swift-ico", .upToNextMinor(from: "0.3.0")),
     .package(
       url: "https://github.com/stackotter/swift-image-formats",
-      .upToNextMinor(from: "0.5.0")
+      .upToNextMinor(from: "0.6.0")
     ),
     .package(
       url: "https://github.com/gregcotten/ZIPFoundationModern",
@@ -75,7 +80,7 @@ let package = Package(
     ),
 
     // File watcher dependencies
-    .package(url: "https://github.com/sersoft-gmbh/swift-inotify", "0.4.0"..<"0.5.0"),
+    .package(url: "https://github.com/sersoft-gmbh/swift-inotify", "0.9.0"..<"0.10.0"),
     // swift-system 1.7.0 breaks builds on Linux systems with kernels <5.11
     //   src: https://github.com/apple/swift-system/issues/385
     .package(url: "https://github.com/apple/swift-system", "1.2.0"..<"1.7.0"),
@@ -90,6 +95,7 @@ let package = Package(
       name: "SwiftBundler",
       dependencies: [
         "SwiftBundlerBuilders",
+        "SwiftBundlerRuntime",
         "SwiftBundlerMacrosPlugin",
         "ErrorKit",
         "Rainbow",
@@ -136,6 +142,9 @@ let package = Package(
           package: "XcodeGen",
           condition: .when(platforms: [.macOS])
         ),
+        // Depended on transitively by XcodeProj, we just depend on it ourselves
+        // to silence a warning related to our AEXML dependency version workaround
+        "AEXML",
 
         // Hot reloading related dependencies
         .product(
@@ -229,6 +238,15 @@ let package = Package(
           name: "AsyncAlgorithms",
           package: "swift-async-algorithms",
           condition: .when(platforms: [.linux])
+        ),
+        // This dependency is only used by the Linux implementation, but SwiftPM
+        // 6.4.1 appears to mistakenly remove the Mutex dependency from
+        // SwiftBundler when this dependency of FileSystemWatcher dependency is
+        // inactive, so we have to make this dependency unconditional. See issue
+        // #254.
+        .product(
+          name: "Mutex",
+          package: "swift-mutex"
         ),
       ]
     ),

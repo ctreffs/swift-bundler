@@ -16,6 +16,14 @@ struct ConfigMigrateCommand: ErrorHandledCommand {
   )
   var packageDirectory: URL?
 
+  /// Overrides the default configuration file location.
+  @Option(
+    name: [.customLong("config-file")],
+    help: "Overrides the default configuration file location",
+    transform: URL.init(fileURLWithPath:)
+  )
+  var configurationFile: URL?
+
   @Flag(
     name: .shortAndLong,
     help: "Print verbose error messages."
@@ -23,11 +31,18 @@ struct ConfigMigrateCommand: ErrorHandledCommand {
   public var verbose = false
 
   func wrappedRun() async throws(RichError<SwiftBundlerError>) {
-    _ = try await RichError<SwiftBundlerError>.catch {
-      try await PackageConfiguration.load(
+    do {
+      _ = try await PackageConfiguration.load(
         fromDirectory: packageDirectory ?? URL(fileURLWithPath: "."),
+        customFile: configurationFile,
         migrateConfiguration: true
       )
+    } catch let error {
+      if case .configurationIsAlreadyUpToDate = error.message {
+        log.info("Already up to date")
+        return
+      }
+      throw RichError(cause: error)
     }
 
     log.info("Successfully migrated configuration to the latest format.")
