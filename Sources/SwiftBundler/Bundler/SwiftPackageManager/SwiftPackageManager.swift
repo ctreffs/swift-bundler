@@ -307,7 +307,10 @@ enum SwiftPackageManager {
             "-Xlinker", "-debug",
           ]
         } else {
-          debugArguments = []
+          // Release builds otherwise put DWARF sections in the executable, whose long section names live in
+          // the COFF string table. Inserting the application manifest drops that table, which corrupts the
+          // executable, so release builds write CodeView debug info to a PDB instead.
+          debugArguments = ["-debug-info-format", "codeview"]
         }
 
         if buildContext.isGUIExecutable {
