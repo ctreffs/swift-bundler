@@ -619,8 +619,9 @@ enum GenericWindowsBundler: Bundler {
       return nil
     }
 
-    // Parse the PATH environment variable.
-    let pathVar = ProcessInfo.processInfo.environment["Path"] ?? ""
+    // Parse the PATH environment variable. Windows names are case-insensitive: a shell started from
+    // Git Bash calls it `PATH`, others `Path`.
+    let pathVar = ProcessInfo.processInfo.environment.first { $0.key.uppercased() == "PATH" }?.value ?? ""
     let pathDirectories = pathVar.split(separator: ";").map { path in
       URL(fileURLWithPath: String(path))
     }
