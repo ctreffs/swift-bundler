@@ -273,9 +273,17 @@ enum GenericWindowsBundler: Bundler {
       additionalContext: additionalContext
     )
 
+    let productBundleNames = try Error.catch {
+      try ResourceBundler.resourceBundleNames(
+        ofProduct: context.appConfiguration.product,
+        in: context.packageGraph,
+        platform: context.platform
+      )
+    }
     try copyResources(
       from: context.productsDirectory,
-      to: structure.resources
+      to: structure.resources,
+      productBundleNames: productBundleNames
     )
 
     return structure
@@ -449,7 +457,8 @@ enum GenericWindowsBundler: Bundler {
     let dlls = try await enumerateDynamicLibraryDependencies(
       module: module,
       productsDirectory: productsDirectory,
-      systemDLLNameAllowList: dllBundlingAllowList
+      systemDLLNameAllowList: dllBundlingAllowList,
+      packageDirectories: packageDirectories(of: context.packageGraph)
     )
 
     for dll in dlls {
@@ -514,14 +523,27 @@ enum GenericWindowsBundler: Bundler {
     }
   }
 
+  /// The local directories of the packages in a package graph. DLLs that
+  /// ship inside them (such as the prebuilt library of a binary dependency,
+  /// found through `Path`) are dependencies of the app, not system DLLs.
+  private static func packageDirectories(
+    of packageGraph: SwiftPackageManager.PackageGraph
+  ) -> [URL] {
+    ([packageGraph.rootPackage] + Array(packageGraph.dependencyPackages.values))
+      .map { $0.localCheckout.actuallyResolvingSymlinksInPath() }
+  }
+
   /// Enumerates the non-system DLLs depended on by the given module.
   /// - Parameter dllNameAllowList: A list of allowed dll names, in lowercase.
   ///   When not present, system DLLs depended upon by the module are
   ///   unconditionally discovered.
+  /// - Parameter packageDirectories: Directories whose DLLs are always
+  ///   included, in addition to the products directory.
   static func enumerateDynamicLibraryDependencies(
     module: URL,
     productsDirectory: URL,
-    systemDLLNameAllowList: [String]?
+    systemDLLNameAllowList: [String]?,
+    packageDirectories: [URL] = []
   ) async throws(Error) -> [URL] {
     let output: String
     do {
@@ -572,6 +594,7 @@ enum GenericWindowsBundler: Bundler {
       // apps).
       return dlls.filter { dll in
         dll.isContained(in: productsDirectory)
+        || packageDirectories.contains { dll.isContained(in: $0) }
         || systemDLLNameAllowList.contains(dll.lastPathComponent.lowercased())
       }
     } else {
@@ -616,12 +639,19 @@ enum GenericWindowsBundler: Bundler {
     return dll
   }
 
-  /// Copies any resource bundles produced by the build system and changes
-  /// their extension from `.resources` to `.bundle` for consistency with
-  /// bundling on Apple platforms.
+  /// Copies the resource bundles of the product's targets produced by the
+  /// build system. The native build system names them `.resources`, which
+  /// become `.bundle` for consistency with bundling on Apple platforms; the
+  /// swiftbuild build system already names them `.bundle`, and they are
+  /// copied unchanged.
+  /// - Parameter productBundleNames: The `.bundle` file names of the
+  ///   product's targets (see ``ResourceBundler/resourceBundleNames(ofProduct:in:platform:)``).
+  ///   The products directory is shared by all products and test targets of
+  ///   a package, so other bundles are skipped.
   private static func copyResources(
     from sourceDirectory: URL,
-    to destinationDirectory: URL
+    to destinationDirectory: URL,
+    productBundleNames: Set<String>
   ) throws(Error) {
     let contents = try FileManager.default.contentsOfDirectory(
       at: sourceDirectory,
@@ -629,14 +659,16 @@ enum GenericWindowsBundler: Bundler {
     )
 
     let bundles = contents.filter { file in
-      file.pathExtension == "resources"
+      ["resources", "bundle"].contains(file.pathExtension)
         && file.exists(withType: .directory)
     }
 
     for bundle in bundles {
-      log.info("Copying resource bundle '\(bundle.lastPathComponent)'")
-
       let bundleName = bundle.deletingPathExtension().lastPathComponent
+      guard productBundleNames.contains("\(bundleName).bundle") else {
+        log.debug("Skipping resource bundle '\(bundle.lastPathComponent)' (not used by the product)")
+        continue
+      }
 
       let destinationBundle: URL
       if bundleName == "swift-windowsappsdk_CWinAppSDK" {
@@ -647,6 +679,7 @@ enum GenericWindowsBundler: Bundler {
       } else {
         destinationBundle = destinationDirectory / "\(bundleName).bundle"
       }
+      log.info("Copying resource bundle '\(bundle.lastPathComponent)'")
 
       try FileManager.default.copyItem(
         at: bundle,
@@ -677,7 +710,7 @@ enum GenericWindowsBundler: Bundler {
     if pdbFile.exists() {
       let pdbDestination = destination.replacingPathExtension(with: "pdb")
       try FileManager.default.copyItem(
-        at: source,
+        at: pdbFile,
         to: pdbDestination,
         errorMessage: ErrorMessage.failedToCopyPDB
       )
